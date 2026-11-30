@@ -98,6 +98,16 @@ convention, and so is every sample. An unknown convention, or one pyro cannot
 resolve for the base input (missing reference values), fails naming the
 parameter and convention.
 
+**The base input's own code means the base input's own convention.** If the
+convention names the code of the base input (`units: gs2` on a GS2 template,
+per scan or per parameter), GyroRun uses `pyro.gk_input.norm_convention` (e.g.
+`gs2_bespoke`), so the written deck holds the requested value. Any other name is
+pyro's standard convention. This changed: `units: gs2` on a template with
+`r_geo != rmaj` or a non-electron n/T reference used to mean `norms.gs2`
+(`beta_ref_ee_B0`), and the deck's `beta` differed from the requested one.
+Known pyro gap: its GS2 writer still multiplies `aky` by `rmaj/r_geo`, so `ky`
+is not written unchanged on such a template, whatever the `units`.
+
 **Every scan should state its units.** Without `units` the values are plain
 floats and PyroScan attaches the base input's own units with a warning
 (`Adding units [...]`), so the same YAML means a different physical value per

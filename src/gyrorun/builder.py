@@ -46,8 +46,11 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
 
     units names the pyro normalisation convention the values are written in
     (pyrokinetics, gs2, cgyro, gene, tglf, gftm, ...), whatever code is being
-    run: pyro converts them to the code it writes. Without it the values are
-    plain floats and PyroScan attaches the base input's own units, with a
+    run: pyro converts them to the code it writes. Exception (changed): if it
+    names the base input's own code, it means that file's own convention, so a
+    GS2 template with 'units: gs2' writes the values unchanged even where
+    pyro's norms.gs2 differs (r_geo != rmaj, non-electron n/T reference).
+    Without units the values are plain floats and PyroScan attaches the base input's own units, with a
     warning. 'value_fmt: ".3f"' sets the precision of the values in run directory
     names. pyro widens it on reload if the values, in the reloading unit, collide
     when rounded, which then no longer finds the directories that were written:
@@ -239,6 +242,11 @@ def attach_units(pyro, values, items, convention):
     Attach to each parameter's values its unit in the named convention, taken
     from the base pyro: the unit of its current value, converted to
     pyro.norms.<convention>. Dimensionless parameters stay plain.
+
+    If the convention names the base input's own code, the base file's own
+    convention (pyro.gk_input.norm_convention) is used instead. This changed:
+    'units: gs2' on a GS2 template with r_geo != rmaj or a non-electron n/T
+    reference used to mean pyro's norms.gs2 and now writes the value unchanged.
     """
     parameter_map = PyroScan(pyro, {}).parameter_map
     parameter_map.update(
@@ -252,7 +260,10 @@ def attach_units(pyro, values, items, convention):
             out[name] = vals
             continue
         try:
-            norm = getattr(pyro.norms, units)
+            # the base input's own code means that file's own convention (e.g.
+            # gs2_bespoke), not pyro's fixed one: the value is written unchanged
+            own_code = units.lower() == pyro.gk_code.lower()
+            norm = getattr(pyro.norms, pyro.gk_input.norm_convention if own_code else units)
         except AttributeError:
             raise ValueError(f"units: {units!r} is not a pyro normalisation convention")
         attr, location = parameter_map[name]

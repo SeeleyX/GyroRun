@@ -419,3 +419,15 @@ def test_pyro_gs2_aky_round_trips_when_r_geo_differs(tmp_path):
     Pyro(gk_file=base).write_gk_file(tmp_path / "out.in")
     aky = [f90nml.read(f)["kt_grids_single_parameters"]["aky"] for f in (base, tmp_path / "out.in")]
     assert aky[1] == pytest.approx(aky[0], rel=1e-12)
+
+def test_runs_per_task_covers_every_run_once(tmp_path):
+    import subprocess
+    scan = {"scan": [{"parameter": "ky", "values": [0.1, 0.2, 0.3, 0.4, 0.5]}]}
+    log = tmp_path / "ran.txt"
+    slurm = {**SLURM, "runs_per_task": 2, "run_command": f"pwd >> {log}"}
+    jobs = execute_scan(BASE, scan, slurm, output_dir_base=str(tmp_path / "s"), dry_run=True)
+    array = tmp_path / "s" / "slurm_array.sh"
+    assert "--array=0-2%" in array.read_text()
+    for task in range(3):
+        subprocess.run(["bash", str(array)], env={**os.environ, "SLURM_ARRAY_TASK_ID": str(task)}, check=True)
+    assert log.read_text().splitlines() == [os.path.abspath(d) for d in jobs["run_dirs"]]

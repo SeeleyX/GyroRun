@@ -4,9 +4,10 @@ import re
 import os
 from pathlib import Path
 
+import f90nml
 import numpy as np
 import pytest
-from pyrokinetics import Pyro, template_dir
+from pyrokinetics import Pyro, PyroScan, template_dir
 from gyrorun.builder import create_scan, execute_scan
 from gyrorun.run_scan import main
 
@@ -364,3 +365,57 @@ def test_from_directory_exclude_drops_named_runs(tmp_path):
                                         "gk_code": "GS2", "exclude": ["case_9"]}}]}
     with pytest.raises(ValueError, match="match no run"):
         create_scan(None, bad, output_dir_base=str(tmp_path / "out2"))
+
+
+def gs2_template(tmp_path, bespoke):
+    """pyro's bundled GS2 template; bespoke: r_geo != rmaj and deuterium the temperature reference."""
+    nml = f90nml.read(template_dir / "input.gs2")
+    if bespoke:
+        nml["theta_grid_parameters"]["r_geo"] = 1.1 * nml["theta_grid_parameters"]["rmaj"]
+        names = [nml[f"species_parameters_{i}"] for i in range(1, nml["species_knobs"]["nspec"] + 1)]
+        for species in names:
+            species["temp"] = 1.3 if species["z"] < 0 else 1.0
+    nml.write(tmp_path / "base.in")
+    return tmp_path / "base.in"
+
+
+@pytest.mark.parametrize("bespoke", [True, False])
+def test_own_code_units_are_the_templates_own_convention(tmp_path, bespoke):
+    base = gs2_template(tmp_path, bespoke)
+    assert Pyro(gk_file=base).gk_input.norm_convention == ("gs2_bespoke" if bespoke else "gs2")
+    scan = {"scan": [{"parameter": "beta", "attr": "numerics", "location": ["beta"], "values": [0.15]},
+                     {"units": "gs2"}, {"flags": ["enforce_consistent_beta_prime"]}]}
+    (d,) = create_scan(str(base), scan, output_dir_base=str(tmp_path / "s"))
+    deck = Path(d) / "input.in"
+    assert f90nml.read(deck)["knobs"]["beta"] == pytest.approx(0.15, rel=1e-12)
+
+    # beta' agrees with the beta that was written: same as pyro's own on that deck
+    written = Pyro(gk_file=deck)
+    beta_prime = written.local_geometry.beta_prime.m
+    written.enforce_consistent_beta_prime()
+    assert beta_prime == pytest.approx(written.local_geometry.beta_prime.m, rel=1e-6)
+
+    # the saved scan reloads, in the file's own units
+    loaded = PyroScan(Pyro(gk_file=base), pyroscan_json=tmp_path / "s" / "pyroscan.json")
+    own = Pyro(gk_file=base)
+    stored = loaded.parameter_dict["beta"].to(getattr(own.norms, own.gk_input.norm_convention))
+    assert stored.m[0] == pytest.approx(0.15, rel=1e-12)
+
+
+def test_other_codes_units_stay_pyros_standard_convention(tmp_path):
+    base = gs2_template(tmp_path, bespoke=True)
+    scan = {"scan": [{"parameter": "beta", "attr": "numerics", "location": ["beta"], "values": [0.15]},
+                     {"units": "tglf"}]}
+    (d,) = create_scan(str(base), scan, output_dir_base=str(tmp_path / "s"))
+    p = Pyro(gk_file=base)
+    expected = (0.15 * p.numerics.beta.to(p.norms.tglf).units).to(p.norms.gs2_bespoke).m
+    assert expected != pytest.approx(0.15, rel=1e-3)
+    assert f90nml.read(Path(d) / "input.in")["knobs"]["beta"] == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.xfail(strict=True, reason="pyro GS2 writer multiplies aky by rmaj/r_geo; the reader does not undo it")
+def test_pyro_gs2_aky_round_trips_when_r_geo_differs(tmp_path):
+    base = gs2_template(tmp_path, bespoke=True)
+    Pyro(gk_file=base).write_gk_file(tmp_path / "out.in")
+    aky = [f90nml.read(f)["kt_grids_single_parameters"]["aky"] for f in (base, tmp_path / "out.in")]
+    assert aky[1] == pytest.approx(aky[0], rel=1e-12)

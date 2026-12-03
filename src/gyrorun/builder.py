@@ -2,6 +2,8 @@ import json
 import os
 import re
 import sys
+from itertools import groupby
+from pathlib import Path
 import numpy as np
 from pyrokinetics import Pyro, PyroScan, PyroHypercube
 from pyrokinetics.pyroscan import get_from_dict
@@ -117,6 +119,26 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
     crossed parameter is a grid axis, in the scan's units:. Point i's runs are
     sample_<i>/ky_<value as typed>, identical but for ky. Several crosses give
     several grid axes.
+
+    A cube may also scan code settings, crossed with every run, as axes outside
+    the sample axis, so one build gives one cube over (settings, sample, ky):
+
+        cube:
+          - ...
+          - gk_code: GFTM
+          - settings:
+              - {parameter: FILTER, values: [0.5, 0.0]}
+              - joint: nbasis                      # varied together, one axis
+                parameters:
+                  - {parameter: NBASIS_MAX, values: [8, 48]}
+                  - {parameter: NXGRID, attr: numerics, location: [ntheta], values: [32, 56]}
+              - {parameter: WIDTH, values: [0.5, 1.0]}
+
+    A setting is a key of the converted code's input (gk_input.data, matched
+    case-insensitively), unless it gives attr and location: NXGRID must, since
+    pyro writes it from numerics.ntheta. Values are plain (no units). Runs are
+    FILTER_0.5/nbasis_0000/WIDTH_0.5/sample_0000/ky_0.1, and pyroscan.json
+    keeps every setting as a scan parameter, so sample_pyro re-applies it.
     """
     kind = "cube" if "cube" in scan_config else "scan"
     items = scan_config[kind]
@@ -126,10 +148,13 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
     source = next((i["from_directory"] for i in items if "from_directory" in i), None)
     gk_code = next((i["gk_code"] for i in items if "gk_code" in i), gk_code)
     code_flags = {k: v for i in items for k, v in i.get("code_flags", {}).items()}
+    settings = [s for i in items for s in i.get("settings", [])]
+    setting_items = [p for s in settings for p in s.get("parameters", [s])]
+    joint = {s["joint"]: [p["parameter"] for p in s["parameters"]] for s in settings if "joint" in s}
 
     if source:
-        if any("cross" in i for i in items):
-            raise ValueError("cross: needs drawn or tabled samples, not from_directory")
+        if any("cross" in i or "settings" in i for i in items):
+            raise ValueError("cross: and settings: need drawn or tabled samples, not from_directory")
         root = os.path.expandvars(os.path.expanduser(source["root"]))
         # from_directory sets base_directory to the source; write() redirects it
         scan = PyroHypercube.from_directory(**{**source, "root": root})
@@ -165,13 +190,26 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
         # each crossed parameter is a grid axis of its own: every point runs at every value
         grid = [c["parameter"] for c in crosses]
         values.update({c["parameter"]: c["values"] for c in crosses})
+        if settings and kind != "cube":
+            raise ValueError("settings: is a cube item; in a scan, list the parameter's values instead")
         convention = next((i["units"] for i in items if "units" in i and "parameter" not in i), None)
         if convention is not None or any("units" in i for i in items):
             values = attach_units(pyro, values, items, convention)
         cls = PyroHypercube if kind == "cube" else PyroScan
         # run directories carry the crossed values as typed: sample_0000/ky_0.1
-        fmt = {"value_fmt": i["value_fmt"] for i in items if "value_fmt" in i} or ({"value_fmt": "g"} if grid else {})
-        if grid:
+        fmt = {"value_fmt": i["value_fmt"] for i in items if "value_fmt" in i} or ({"value_fmt": "g"} if grid or settings else {})
+        if settings:
+            # settings first, so they are the outer axes: one directory per setting, then sample/ky
+            cube_values = {k: v for k, v in values.items() if k not in grid}
+            # PyroScan, not PyroHypercube: the latter fixes the sample axis first and joint_axes to it alone
+            scan = PyroScan(
+                pyro,
+                parameter_dict={**{p["parameter"]: p["values"] for p in setting_items}, **values},
+                joint_axes={**joint, "sample": list(cube_values)},
+                base_directory=output_dir_base,
+                **fmt,
+            )
+        elif grid:
             cube_values = {k: v for k, v in values.items() if k not in grid}
             scan = cls(pyro, cube_values, grid={k: values[k] for k in grid}, base_directory=output_dir_base, **fmt)
         else:
@@ -205,6 +243,17 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
     if code_flags:
         for pyro in scan.pyro_dict.values():
             pyro.add_flags(code_flags)
+    if setting_items:
+        # keys the input lacks are added at their first value (as code_flags would), then scanned
+        stored = {k.lower(): k for k in scan.base_pyro.gk_input.data}  # GFTM/TGLF store keys lower case
+        missing = {p["parameter"]: p["values"][0] for p in setting_items if "attr" not in p and p["parameter"].lower() not in stored}
+        if missing:
+            for pyro in [scan.base_pyro, *scan.pyro_dict.values()]:
+                pyro.add_flags(missing)
+            stored = {k.lower(): k for k in scan.base_pyro.gk_input.data}
+        for p in setting_items:
+            attr, location = (p["attr"], p["location"]) if "attr" in p else ("gk_input", ["data", stored[p["parameter"].lower()]])
+            scan.add_parameter_key(p["parameter"], attr, location)
     per_sample = next((i["code_flags_per_sample"] for i in items if "code_flags_per_sample" in i), None)
     if per_sample:
         with open(os.path.expandvars(os.path.expanduser(per_sample))) as f:
@@ -298,7 +347,14 @@ def execute_scan(
     and a save job that runs after it to write pyroscan.nc. Does not wait.
 
     slurm_config is config.yaml's 'slurm' mapping. run_command is required;
-    nodes, ntasks, max_parallel, qos, setup and save_time_limit are optional.
+    nodes, ntasks, max_parallel, qos, setup, save_time_limit and runs_per_task
+    (runs done one after another by each array task, default 1) are optional.
+    runs_per_task may instead size tasks by one axis of the scan, when run cost
+    varies along it (GFTM: ~2 s a run at NBASIS 24, ~18 s at 56):
+
+        runs_per_task: {axis: nbasis, values: [1250, 1250, 250]}   # one per point
+
+    A task never spans two points of that axis.
     tearing_parameter: the save job stores pyro's tearing parameter and A_par
     parity (linear runs only).
     """
@@ -314,6 +370,10 @@ def execute_scan(
     runs_file = os.path.join(scan_dir, "runs.txt")
     with open(runs_file, "w") as f:
         f.writelines(os.path.abspath(d) + "\n" for d in run_dirs)
+    tasks = task_ranges(run_dirs, output_dir_base, slurm_config.get("runs_per_task", 1))
+    tasks_file = os.path.join(scan_dir, "tasks.txt")
+    with open(tasks_file, "w") as f:
+        f.writelines(f"{first} {last}\n" for first, last in tasks)
 
     context = {
         "job_name": "_".join(scan_dir.split(os.sep)[-2:]),
@@ -324,8 +384,9 @@ def execute_scan(
         **slurm_config,
         "qos_line": f"#SBATCH --qos={slurm_config['qos']}" if slurm_config.get("qos") else "",
         "setup": "\n".join(slurm_config.get("setup", [])),
-        "last_index": len(run_dirs) - 1,
+        "last_index": len(tasks) - 1,
         "runs_file": runs_file,
+        "tasks_file": tasks_file,
         "scan_dir": scan_dir,
         "save_flags": "--tearing" if tearing_parameter else "",
         # the save job reads output with the interpreter, and so the pinned
@@ -349,6 +410,27 @@ def execute_scan(
     )
 
     return {"array": array_id, "save": save_id, "run_dirs": run_dirs}
+
+
+def task_ranges(run_dirs, output_dir_base, runs_per_task):
+    """(first, last) line of runs.txt, 1-based, for each array task."""
+    if isinstance(runs_per_task, int):
+        groups = [(len(run_dirs), runs_per_task)]
+    else:
+        prefix = runs_per_task["axis"] + "_"
+        labels = [
+            next(p for p in Path(d).relative_to(output_dir_base).parts if p.startswith(prefix))
+            for d in run_dirs
+        ]
+        order = list(dict.fromkeys(labels))  # runs come in axis order
+        if len(order) != len(runs_per_task["values"]):
+            raise ValueError(f"runs_per_task needs one value per point of {runs_per_task['axis']}: {len(order)}")
+        groups = [(len(list(g)), runs_per_task["values"][order.index(label)]) for label, g in groupby(labels)]
+    tasks, start = [], 0
+    for n, size in groups:
+        tasks += [(start + i + 1, start + min(i + size, n)) for i in range(0, n, size)]
+        start += n
+    return tasks
 
 
 def validate_parallelization(nml_dict, slurm_script_path=None, slurm_ntasks=None):

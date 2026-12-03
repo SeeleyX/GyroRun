@@ -419,3 +419,44 @@ def test_pyro_gs2_aky_round_trips_when_r_geo_differs(tmp_path):
     Pyro(gk_file=base).write_gk_file(tmp_path / "out.in")
     aky = [f90nml.read(f)["kt_grids_single_parameters"]["aky"] for f in (base, tmp_path / "out.in")]
     assert aky[1] == pytest.approx(aky[0], rel=1e-12)
+
+
+def test_settings_are_outer_axes_with_a_joint_axis_and_survive_reload(tmp_path):
+    from pyrokinetics.pyrohypercube import PyroHypercube
+
+    cube = {"cube": [
+        {"n_samples": 2},
+        {"parameter": "electron_temp_gradient", "values": [0.0, 6.0]},
+        {"cross": [{"parameter": "ky", "values": [0.1, 0.5]}]},
+        {"flags": [{"seed": 3}]},
+        {"gk_code": "GFTM"},
+        {"code_flags": {"FIND_WIDTH": False}},
+        {"settings": [
+            {"parameter": "FILTER", "values": [0.5, 0.0]},
+            {"joint": "nbasis", "parameters": [
+                {"parameter": "NBASIS_MAX", "values": [8, 48]},
+                {"parameter": "NXGRID", "attr": "numerics", "location": ["ntheta"], "values": [32, 56]},
+            ]},
+            {"parameter": "WIDTH", "values": [0.5, 1.25]},
+        ]},
+    ]}
+    out = tmp_path / "x"
+    dirs = create_scan(str(template_dir / "input.gs2"), cube, output_dir_base=str(out))
+    assert len(dirs) == 2 * 2 * 2 * 2 * 2
+    assert str(Path(dirs[0]).relative_to(out)) == "FILTER_0.5/nbasis_0000/WIDTH_0.5/sample_0000/ky_0.1"
+
+    loaded = PyroHypercube(pyroscan_json=out / "pyroscan.json", load_base_pyro=True)
+    assert [axis for axis, _ in loaded.axes()] == ["FILTER", "nbasis", "WIDTH", "sample", "ky"]
+    filters, widths, kys = [0.5, 0.0], [0.5, 1.25], [0.1, 0.5]
+    for d in dirs:
+        f, nb, w, s, k = Path(d).relative_to(out).parts
+        nbasis, nxgrid = {"nbasis_0000": (8, 32), "nbasis_0001": (48, 56)}[nb]
+        deck = deck_text(d)
+        for key, want in (("FILTER", float(f[7:])), ("WIDTH", float(w[6:])), ("NBASIS_MAX", nbasis), ("NXGRID", nxgrid)):
+            assert float(re.search(rf"^{key}\s*=\s*(\S+)", deck, re.M | re.I)[1]) == want
+        got = loaded.sample_pyro(
+            int(s[7:]), FILTER=filters.index(float(f[7:])), nbasis=int(nb[7:]),
+            WIDTH=widths.index(float(w[6:])), ky=kys.index(float(k[3:])),
+        )
+        assert float(got.gk_input.data["width"]) == float(w[6:])
+        assert int(got.gk_input.data["nbasis_max"]) == nbasis and int(got.numerics.ntheta) == nxgrid

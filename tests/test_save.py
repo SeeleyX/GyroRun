@@ -22,3 +22,14 @@ def test_save_tearing_flag(tmp_path):
     # the public CGYRO data has no apar, so only the path is exercised here
     save(scan_dir, tearing=True)
     assert (scan_dir / "pyroscan.nc").exists()
+
+
+def test_save_linear_keeps_final_complex_eigenfunction(tmp_path):
+    scan_dir = shutil.copytree(DATA, tmp_path / "scan")
+    save(scan_dir)
+    with xr.open_dataset(scan_dir / "pyroscan.nc") as ds:
+        assert "eigenfunctions_squared" not in ds
+        assert "eigenfunctions" in ds
+        assert "time" not in ds["eigenfunctions"].dims
+        assert "time" not in ds["growth_rate"].dims
+        assert "mode_frequency_tolerance" in ds

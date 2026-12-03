@@ -2,6 +2,8 @@ import json
 import os
 import re
 import sys
+from itertools import groupby
+from pathlib import Path
 import numpy as np
 from pyrokinetics import Pyro, PyroScan, PyroHypercube
 from pyrokinetics.pyroscan import get_from_dict
@@ -347,6 +349,12 @@ def execute_scan(
     slurm_config is config.yaml's 'slurm' mapping. run_command is required;
     nodes, ntasks, max_parallel, qos, setup, save_time_limit and runs_per_task
     (runs done one after another by each array task, default 1) are optional.
+    runs_per_task may instead size tasks by one axis of the scan, when run cost
+    varies along it (GFTM: ~2 s a run at NBASIS 24, ~18 s at 56):
+
+        runs_per_task: {axis: nbasis, values: [1250, 1250, 250]}   # one per point
+
+    A task never spans two points of that axis.
     tearing_parameter: the save job stores pyro's tearing parameter and A_par
     parity (linear runs only).
     """
@@ -362,6 +370,10 @@ def execute_scan(
     runs_file = os.path.join(scan_dir, "runs.txt")
     with open(runs_file, "w") as f:
         f.writelines(os.path.abspath(d) + "\n" for d in run_dirs)
+    tasks = task_ranges(run_dirs, output_dir_base, slurm_config.get("runs_per_task", 1))
+    tasks_file = os.path.join(scan_dir, "tasks.txt")
+    with open(tasks_file, "w") as f:
+        f.writelines(f"{first} {last}\n" for first, last in tasks)
 
     context = {
         "job_name": "_".join(scan_dir.split(os.sep)[-2:]),
@@ -369,12 +381,12 @@ def execute_scan(
         "ntasks": 1,
         "max_parallel": 50,
         "save_time_limit": "00:30:00",
-        "runs_per_task": 1,
         **slurm_config,
         "qos_line": f"#SBATCH --qos={slurm_config['qos']}" if slurm_config.get("qos") else "",
         "setup": "\n".join(slurm_config.get("setup", [])),
-        "last_index": -(-len(run_dirs) // slurm_config.get("runs_per_task", 1)) - 1,
+        "last_index": len(tasks) - 1,
         "runs_file": runs_file,
+        "tasks_file": tasks_file,
         "scan_dir": scan_dir,
         "save_flags": "--tearing" if tearing_parameter else "",
         # the save job reads output with the interpreter, and so the pinned
@@ -398,6 +410,27 @@ def execute_scan(
     )
 
     return {"array": array_id, "save": save_id, "run_dirs": run_dirs}
+
+
+def task_ranges(run_dirs, output_dir_base, runs_per_task):
+    """(first, last) line of runs.txt, 1-based, for each array task."""
+    if isinstance(runs_per_task, int):
+        groups = [(len(run_dirs), runs_per_task)]
+    else:
+        prefix = runs_per_task["axis"] + "_"
+        labels = [
+            next(p for p in Path(d).relative_to(output_dir_base).parts if p.startswith(prefix))
+            for d in run_dirs
+        ]
+        order = list(dict.fromkeys(labels))  # runs come in axis order
+        if len(order) != len(runs_per_task["values"]):
+            raise ValueError(f"runs_per_task needs one value per point of {runs_per_task['axis']}: {len(order)}")
+        groups = [(len(list(g)), runs_per_task["values"][order.index(label)]) for label, g in groupby(labels)]
+    tasks, start = [], 0
+    for n, size in groups:
+        tasks += [(start + i + 1, start + min(i + size, n)) for i in range(0, n, size)]
+        start += n
+    return tasks
 
 
 def validate_parallelization(nml_dict, slurm_script_path=None, slurm_ntasks=None):

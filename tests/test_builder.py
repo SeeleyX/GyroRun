@@ -472,3 +472,13 @@ def test_runs_per_task_covers_every_run_once(tmp_path):
     for task in range(3):
         subprocess.run(["bash", str(array)], env={**os.environ, "SLURM_ARRAY_TASK_ID": str(task)}, check=True)
     assert log.read_text().splitlines() == [os.path.abspath(d) for d in jobs["run_dirs"]]
+
+
+def test_runs_per_task_by_axis_never_spans_two_points(tmp_path):
+    from gyrorun.builder import task_ranges
+    out = tmp_path / "s"
+    runs = [str(out / f"nbasis_{nb:04d}" / f"sample_{s:04d}") for nb in range(2) for s in range(5)]
+    assert task_ranges(runs, str(out), 2) == [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10)]
+    assert task_ranges(runs, str(out), {"axis": "nbasis", "values": [5, 2]}) == [(1, 5), (6, 7), (8, 9), (10, 10)]
+    with pytest.raises(ValueError, match="one value per point"):
+        task_ranges(runs, str(out), {"axis": "nbasis", "values": [5]})

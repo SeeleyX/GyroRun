@@ -419,3 +419,66 @@ def test_pyro_gs2_aky_round_trips_when_r_geo_differs(tmp_path):
     Pyro(gk_file=base).write_gk_file(tmp_path / "out.in")
     aky = [f90nml.read(f)["kt_grids_single_parameters"]["aky"] for f in (base, tmp_path / "out.in")]
     assert aky[1] == pytest.approx(aky[0], rel=1e-12)
+
+
+def test_settings_are_outer_axes_with_a_joint_axis_and_survive_reload(tmp_path):
+    from pyrokinetics.pyrohypercube import PyroHypercube
+
+    cube = {"cube": [
+        {"n_samples": 2},
+        {"parameter": "electron_temp_gradient", "values": [0.0, 6.0]},
+        {"cross": [{"parameter": "ky", "values": [0.1, 0.5]}]},
+        {"flags": [{"seed": 3}]},
+        {"gk_code": "GFTM"},
+        {"code_flags": {"FIND_WIDTH": False}},
+        {"settings": [
+            {"parameter": "FILTER", "values": [0.5, 0.0]},
+            {"joint": "nbasis", "parameters": [
+                {"parameter": "NBASIS_MAX", "values": [8, 48]},
+                {"parameter": "NXGRID", "attr": "numerics", "location": ["ntheta"], "values": [32, 56]},
+            ]},
+            {"parameter": "WIDTH", "values": [0.5, 1.25]},
+        ]},
+    ]}
+    out = tmp_path / "x"
+    dirs = create_scan(str(template_dir / "input.gs2"), cube, output_dir_base=str(out))
+    assert len(dirs) == 2 * 2 * 2 * 2 * 2
+    assert str(Path(dirs[0]).relative_to(out)) == "FILTER_0.5/nbasis_0000/WIDTH_0.5/sample_0000/ky_0.1"
+
+    loaded = PyroHypercube(pyroscan_json=out / "pyroscan.json", load_base_pyro=True)
+    assert [axis for axis, _ in loaded.axes()] == ["FILTER", "nbasis", "WIDTH", "sample", "ky"]
+    filters, widths, kys = [0.5, 0.0], [0.5, 1.25], [0.1, 0.5]
+    for d in dirs:
+        f, nb, w, s, k = Path(d).relative_to(out).parts
+        nbasis, nxgrid = {"nbasis_0000": (8, 32), "nbasis_0001": (48, 56)}[nb]
+        deck = deck_text(d)
+        for key, want in (("FILTER", float(f[7:])), ("WIDTH", float(w[6:])), ("NBASIS_MAX", nbasis), ("NXGRID", nxgrid)):
+            assert float(re.search(rf"^{key}\s*=\s*(\S+)", deck, re.M | re.I)[1]) == want
+        got = loaded.sample_pyro(
+            int(s[7:]), FILTER=filters.index(float(f[7:])), nbasis=int(nb[7:]),
+            WIDTH=widths.index(float(w[6:])), ky=kys.index(float(k[3:])),
+        )
+        assert float(got.gk_input.data["width"]) == float(w[6:])
+        assert int(got.gk_input.data["nbasis_max"]) == nbasis and int(got.numerics.ntheta) == nxgrid
+
+def test_runs_per_task_covers_every_run_once(tmp_path):
+    import subprocess
+    scan = {"scan": [{"parameter": "ky", "values": [0.1, 0.2, 0.3, 0.4, 0.5]}]}
+    log = tmp_path / "ran.txt"
+    slurm = {**SLURM, "runs_per_task": 2, "run_command": f"pwd >> {log}"}
+    jobs = execute_scan(BASE, scan, slurm, output_dir_base=str(tmp_path / "s"), dry_run=True)
+    array = tmp_path / "s" / "slurm_array.sh"
+    assert "--array=0-2%" in array.read_text()
+    for task in range(3):
+        subprocess.run(["bash", str(array)], env={**os.environ, "SLURM_ARRAY_TASK_ID": str(task)}, check=True)
+    assert log.read_text().splitlines() == [os.path.abspath(d) for d in jobs["run_dirs"]]
+
+
+def test_runs_per_task_by_axis_never_spans_two_points(tmp_path):
+    from gyrorun.builder import task_ranges
+    out = tmp_path / "s"
+    runs = [str(out / f"nbasis_{nb:04d}" / f"sample_{s:04d}") for nb in range(2) for s in range(5)]
+    assert task_ranges(runs, str(out), 2) == [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10)]
+    assert task_ranges(runs, str(out), {"axis": "nbasis", "values": [5, 2]}) == [(1, 5), (6, 7), (8, 9), (10, 10)]
+    with pytest.raises(ValueError, match="one value per point"):
+        task_ranges(runs, str(out), {"axis": "nbasis", "values": [5]})

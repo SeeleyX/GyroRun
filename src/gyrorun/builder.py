@@ -238,19 +238,27 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
     if "enforce_consistent_pvg" in flags and "gamma_exb" in values:
         scan.add_consistency_step("enforce_consistent_pvg")
 
+    # Until it is written, every run of a drawn or tabled scan is still a copy of the base (parameters are applied at
+    # write), so convert and flag the base once and copy it again: add_flags re-reads a GFTM deck's geometry, ~1 s a
+    # run, ~40 h for a 600 000-run settings cube. from_directory runs differ, so they are flagged one by one.
+    if not source:
+        scan.pyro_dict = {}
     if gk_code:
         scan.convert_gk_code(gk_code)
+    flagged = list(scan.pyro_dict.values()) if source else [scan.base_pyro]
     if code_flags:
-        for pyro in scan.pyro_dict.values():
+        for pyro in flagged:
             pyro.add_flags(code_flags)
     if setting_items:
         # keys the input lacks are added at their first value (as code_flags would), then scanned
         stored = {k.lower(): k for k in scan.base_pyro.gk_input.data}  # GFTM/TGLF store keys lower case
         missing = {p["parameter"]: p["values"][0] for p in setting_items if "attr" not in p and p["parameter"].lower() not in stored}
         if missing:
-            for pyro in [scan.base_pyro, *scan.pyro_dict.values()]:
+            for pyro in {id(p): p for p in [scan.base_pyro, *flagged]}.values():
                 pyro.add_flags(missing)
             stored = {k.lower(): k for k in scan.base_pyro.gk_input.data}
+    if not source:
+        scan.build_pyro_dict()
         for p in setting_items:
             attr, location = (p["attr"], p["location"]) if "attr" in p else ("gk_input", ["data", stored[p["parameter"].lower()]])
             scan.add_parameter_key(p["parameter"], attr, location)

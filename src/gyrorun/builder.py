@@ -1,3 +1,4 @@
+import copy
 import json
 import os
 import re
@@ -6,6 +7,7 @@ from itertools import groupby
 from pathlib import Path
 import numpy as np
 from pyrokinetics import Pyro, PyroScan, PyroHypercube
+from pyrokinetics.diagnostics import Diagnostics
 from pyrokinetics.pyroscan import get_from_dict
 from scipy.stats import qmc
 from .slurm import generate_sbatch_script, submit_job
@@ -14,6 +16,8 @@ from .slurm import generate_sbatch_script, submit_job
 PROJECT_ROOT = os.path.dirname(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 )
+# the check's own ballooning domain: TGLF/GFTM decks give pyro nperiod 1, far too short
+IDEAL_BALLOONING = {"threshold": 0.0, "nperiod": 5, "ntheta": 64}
 
 
 def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=None):
@@ -139,6 +143,17 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
     pyro writes it from numerics.ntheta. Values are plain (no units). Runs are
     FILTER_0.5/nbasis_0000/WIDTH_0.5/sample_0000/ky_0.1, and pyroscan.json
     keeps every setting as a scan parameter, so sample_pyro re-applies it.
+
+    An 'ideal_ballooning' item checks each case with pyro's ideal-ballooning
+    solver at theta0 = 0 before anything is submitted:
+
+        - ideal_ballooning: {threshold: 0.0, nperiod: 5, ntheta: 64}   # all optional
+
+    A case is unstable when pyro's eigenvalue (about gamma^2 with its sign) is
+    above threshold. A drawn cube replaces unstable samples with new draws from
+    the same seeded engine, so it keeps n_samples; a scan, or a cube from a
+    table or directory, warns and runs every case. Every eigenvalue and each
+    rejected sample go to ideal_ballooning.json in the leaf.
     """
     kind = "cube" if "cube" in scan_config else "scan"
     items = scan_config[kind]
@@ -151,6 +166,8 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
     settings = [s for i in items for s in i.get("settings", [])]
     setting_items = [p for s in settings for p in s.get("parameters", [s])]
     joint = {s["joint"]: [p["parameter"] for p in s["parameters"]] for s in settings if "joint" in s}
+    check = next(({**IDEAL_BALLOONING, **(i["ideal_ballooning"] or {})} for i in items if "ideal_ballooning" in i), None)
+    gamma, rejected = {}, []
 
     if source:
         if any("cross" in i or "settings" in i for i in items):
@@ -160,6 +177,7 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
         scan = PyroHypercube.from_directory(**{**source, "root": root})
     else:
         pyro = Pyro(gk_file=base_filepath)
+        convention = next((i["units"] for i in items if "units" in i and "parameter" not in i), None)
         table = next((i["samples_from"] for i in items if "samples_from" in i), None)
         if table:
             with open(os.path.expandvars(os.path.expanduser(table["file"]))) as f:
@@ -180,9 +198,16 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
                 raise ValueError("scale: log needs a range above zero")
             bounds[log] = np.log(bounds[log])
             # pyro has no sampler of its own; its how-to draws samples by hand too
-            sample = qmc.LatinHypercube(d=len(values), rng=seed).random(n_samples)
-            sample = qmc.scale(sample, bounds[:, 0], bounds[:, 1])
-            sample[:, log] = np.exp(sample[:, log])
+            engine = qmc.LatinHypercube(d=len(values), rng=seed)
+
+            def draw(n):
+                sample = qmc.scale(engine.random(n), bounds[:, 0], bounds[:, 1])
+                sample[:, log] = np.exp(sample[:, log])
+                return sample
+
+            sample = draw(n_samples)
+            if check:
+                sample, gamma, rejected = redraw_unstable(pyro, sample, list(values), draw, items, flags, convention, check)
             values = {name: sample[:, i].tolist() for i, name in enumerate(values)}
         crosses = [c for i in items if "cross" in i for c in i["cross"]]
         if crosses and kind != "cube":
@@ -192,7 +217,6 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
         values.update({c["parameter"]: c["values"] for c in crosses})
         if settings and kind != "cube":
             raise ValueError("settings: is a cube item; in a scan, list the parameter's values instead")
-        convention = next((i["units"] for i in items if "units" in i and "parameter" not in i), None)
         if convention is not None or any("units" in i for i in items):
             values = attach_units(pyro, values, items, convention)
         cls = PyroHypercube if kind == "cube" else PyroScan
@@ -215,28 +239,7 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
         else:
             scan = cls(pyro, values, base_directory=output_dir_base, **fmt)
 
-    for item in items:
-        if "parameter" in item and "attr" in item:
-            scan.add_parameter_key(item["parameter"], item["attr"], item["location"])
-
-    # pyro's consistency steps run after every parameter is set and are saved to
-    # pyroscan.json, so sample_pyro on the reloaded scan is the deck that ran
-    for item in items:
-        if "link" in item:
-            attr, (primary, *key) = scan.parameter_map[item["parameter"]]
-            for other in item["link"]["species"]:
-                scan.add_consistency_step(
-                    "link", attr=attr, source=[primary, *key], target=[other, *key],
-                    mode=item["link"].get("mode", "equal"),
-                )
-    qn = next((f["enforce_quasineutrality"] for f in flags if isinstance(f, dict) and "enforce_quasineutrality" in f), None)
-    if qn:
-        scan.add_consistency_step("enforce_quasineutrality", species=qn)
-    # beta' depends on the gradients as well as beta, so it is enforced whatever is scanned
-    if "enforce_consistent_beta_prime" in flags:
-        scan.add_consistency_step("enforce_consistent_beta_prime")
-    if "enforce_consistent_pvg" in flags and "gamma_exb" in values:
-        scan.add_consistency_step("enforce_consistent_pvg")
+    configure(scan, items, flags, values)
 
     if gk_code:
         scan.convert_gk_code(gk_code)
@@ -283,7 +286,93 @@ def create_scan(base_filepath, scan_config, output_dir_base="scans", gk_code=Non
             scan.add_parameter_key(k, "gk_input", ["data", stored[k.lower()]])
     scan.write(base_directory=output_dir_base)
 
+    if check:
+        if not gamma:  # a grid scan, or a cube from a table or directory: nothing to redraw, so warn
+            # ponytail: one solve per run (~0.13 s); cache by sample if ky crosses make it slow
+            gamma = {name: ideal_gamma(pyro, check) for name, pyro in scan.pyro_dict.items()}
+            unstable = [name for name, g in gamma.items() if g > check["threshold"]]
+            if unstable:
+                print(
+                    f"WARNING: {len(unstable)}/{len(gamma)} runs are ideal-ballooning unstable "
+                    f"(> {check['threshold']}), running them anyway: {unstable[:5]}"
+                )
+        with open(os.path.join(output_dir_base, "ideal_ballooning.json"), "w") as f:
+            json.dump({"settings": check, "gamma": gamma, "rejected": rejected}, f, indent=1)
+
     return [str(d) for d in scan.run_directories]
+
+
+def configure(scan, items, flags, values):
+    """Register the scan's parameter keys and pyro consistency steps."""
+    for item in items:
+        if "parameter" in item and "attr" in item:
+            scan.add_parameter_key(item["parameter"], item["attr"], item["location"])
+
+    # pyro's consistency steps run after every parameter is set and are saved to
+    # pyroscan.json, so sample_pyro on the reloaded scan is the deck that ran
+    for item in items:
+        if "link" in item:
+            attr, (primary, *key) = scan.parameter_map[item["parameter"]]
+            for other in item["link"]["species"]:
+                scan.add_consistency_step(
+                    "link", attr=attr, source=[primary, *key], target=[other, *key],
+                    mode=item["link"].get("mode", "equal"),
+                )
+    qn = next((f["enforce_quasineutrality"] for f in flags if isinstance(f, dict) and "enforce_quasineutrality" in f), None)
+    if qn:
+        scan.add_consistency_step("enforce_quasineutrality", species=qn)
+    # beta' depends on the gradients as well as beta, so it is enforced whatever is scanned
+    if "enforce_consistent_beta_prime" in flags:
+        scan.add_consistency_step("enforce_consistent_beta_prime")
+    if "enforce_consistent_pvg" in flags and "gamma_exb" in values:
+        scan.add_consistency_step("enforce_consistent_pvg")
+
+
+def ideal_gamma(pyro, check):
+    """
+    pyro's ideal-ballooning eigenvalue at theta0 = 0 (about gamma^2 with its
+    sign; > 0 is unstable), on the check's ballooning domain, not the deck's.
+    """
+    p = copy.deepcopy(pyro)
+    p.numerics.nperiod, p.numerics.ntheta = check["nperiod"], check["ntheta"]
+    # pyro's MetricTerms combines beta_prime with the geometry's B without the
+    # norms context, so a scan's beta_prime (pyro's bref_B0) on a B_unit geometry
+    # gives NaN: express it in the geometry's own B reference first
+    lg = p.local_geometry
+    lg.beta_prime = lg.beta_prime.to(lg.B0.units**2 / p.norms.pyrokinetics.lref, p.norms.context)
+    return float(Diagnostics(p).ideal_ballooning_solver(0.0))
+
+
+def redraw_unstable(pyro, sample, names, draw, items, flags, convention, check):
+    """
+    Replace each drawn cube sample above the check's threshold with a new draw
+    from the same Latin hypercube engine until every sample is stable. Returns
+    the samples, each one's eigenvalue, and the rejected samples.
+    """
+    gamma = np.empty(len(sample))
+    todo = np.arange(len(sample))
+    rejected = []
+    for _ in range(20):  # ponytail: fixed cap; raise it if a stable region this small is intended
+        values = {name: sample[todo, i].tolist() for i, name in enumerate(names)}
+        if convention is not None or any("units" in i for i in items):
+            values = attach_units(pyro, values, items, convention)
+        # parameters and consistency steps apply on update, as in write()
+        probe = PyroHypercube(pyro, values)
+        configure(probe, items, flags, values)
+        probe.update_self_parameters()
+        gamma[todo] = [ideal_gamma(p, check) for p in probe.pyro_dict.values()]
+        bad = todo[gamma[todo] > check["threshold"]]
+        rejected += [
+            {**dict(zip(names, sample[i].tolist())), "gamma": gamma[i]} for i in bad
+        ]
+        if not len(bad):
+            return sample, {f"sample_{i:04d}": g for i, g in enumerate(gamma.tolist())}, rejected
+        sample[bad] = draw(len(bad))
+        todo = bad
+    raise ValueError(
+        f"ideal_ballooning: {len(todo)} of {len(sample)} samples still unstable after 20 redraws "
+        f"({len(rejected)} rejected); narrow the ranges or raise the threshold"
+    )
 
 
 def attach_units(pyro, values, items, convention):

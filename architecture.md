@@ -166,6 +166,29 @@ The draw is passed to `PyroHypercube`, which writes run directories
 uv run gyrorun examples/pyrocube.yaml
 ```
 
+### Ideal-ballooning check
+
+An `ideal_ballooning` item checks every case with pyro's
+`Diagnostics.ideal_ballooning_solver` at θ0 = 0 before anything is submitted:
+
+```yaml
+- ideal_ballooning:
+    threshold: 0.0   # unstable above this
+    nperiod: 5       # the check's own ballooning domain, not the deck's
+    ntheta: 64
+```
+
+All keys are optional (`{}` gives these defaults). The solver returns the
+ballooning eigenvalue, about γ² with its sign, in GS2 normalisation; only its
+sign is robust, since its magnitude shrinks as `nperiod` grows. A drawn cube
+replaces each unstable sample with a new draw from the same seeded Latin
+hypercube engine until all `n_samples` are stable (it fails after 20 rounds). A
+scan, or a cube from a table or directory, warns and runs every case. Crossed
+and settings axes are not checked separately: the eigenvalue depends only on
+the equilibrium. `ideal_ballooning.json` in the leaf holds the settings, every
+case's eigenvalue and the rejected samples, which map the unstable region. The
+check takes ~0.13 s a case on the login node.
+
 ### Slurm execution
 
 `slurm` in the config sets `partition`, `account`, `time_limit` and the

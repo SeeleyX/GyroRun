@@ -482,3 +482,47 @@ def test_runs_per_task_by_axis_never_spans_two_points(tmp_path):
     assert task_ranges(runs, str(out), {"axis": "nbasis", "values": [5, 2]}) == [(1, 5), (6, 7), (8, 9), (10, 10)]
     with pytest.raises(ValueError, match="one value per point"):
         task_ranges(runs, str(out), {"axis": "nbasis", "values": [5]})
+
+
+SHAT = {"parameter": "shat", "attr": "local_geometry", "location": ["shat"]}
+
+
+def test_ideal_ballooning_redraws_unstable_cube_samples(tmp_path, monkeypatch):
+    monkeypatch.setattr("gyrorun.builder.ideal_gamma", lambda pyro, check: pyro.local_geometry.shat.m - 2.0)
+    cube = {"cube": [{"n_samples": 8}, {**SHAT, "values": [0.5, 3.0]}, {"flags": [{"seed": 0}]}, {"ideal_ballooning": {}}]}
+    dirs = create_scan(BASE, cube, output_dir_base=str(tmp_path / "a"))
+    create_scan(BASE, cube, output_dir_base=str(tmp_path / "b"))
+
+    assert len(dirs) == 8
+    shats = [Pyro(gk_file=Path(d) / "input.cgyro").local_geometry.shat.m for d in dirs]
+    assert all(s <= 2.0 for s in shats)
+    record = json.loads((tmp_path / "a" / "ideal_ballooning.json").read_text())
+    assert record["rejected"] and all(r["shat"] > 2.0 for r in record["rejected"])
+    assert record == json.loads((tmp_path / "b" / "ideal_ballooning.json").read_text())
+
+
+def test_ideal_ballooning_warns_on_a_scan_and_runs_everything(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("gyrorun.builder.ideal_gamma", lambda pyro, check: pyro.local_geometry.shat.m - 2.0)
+    scan = {"scan": [{**SHAT, "values": [1.0, 3.0]}, {"ideal_ballooning": {"threshold": 0.5}}]}
+    dirs = create_scan(BASE, scan, output_dir_base=str(tmp_path / "s"))
+
+    assert len(dirs) == 2
+    assert "1/2 runs are ideal-ballooning unstable (> 0.5)" in capsys.readouterr().out
+    assert json.loads((tmp_path / "s" / "ideal_ballooning.json").read_text())["gamma"] == {"shat_1.00": -1.0, "shat_3.00": 1.0}
+
+
+def test_ideal_ballooning_solves_a_beta_prime_scan_on_a_b_unit_geometry(tmp_path):
+    # pyro stores a scan's beta_prime in bref_B0, which its solver cannot mix with CGYRO's B_unit geometry
+    from gyrorun.builder import IDEAL_BALLOONING, ideal_gamma
+    base = Pyro(gk_file=BASE)
+    bp = base.local_geometry.beta_prime.m
+    scan = {"scan": [
+        {"parameter": "beta_prime", "attr": "local_geometry", "location": ["beta_prime"], "values": [bp, 2.5 * bp]},
+        {"gk_code": "GFTM"},
+        {"ideal_ballooning": {}},
+    ]}
+    create_scan(BASE, scan, output_dir_base=str(tmp_path / "s"))
+    gamma = list(json.loads((tmp_path / "s" / "ideal_ballooning.json").read_text())["gamma"].values())
+
+    assert np.isfinite(gamma).all()
+    assert np.isclose(gamma[0], ideal_gamma(base, IDEAL_BALLOONING), rtol=1e-6)

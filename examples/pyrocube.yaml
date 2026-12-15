@@ -36,3 +36,4 @@ scans:
       - flags:
           - seed: 0        # same seed, same samples
       - units: tglf        # convention the values are in, whatever code runs
+      # - ideal_ballooning: {threshold: 0.0}   # redraw ideal-MHD unstable samples

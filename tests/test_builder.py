@@ -413,7 +413,6 @@ def test_other_codes_units_stay_pyros_standard_convention(tmp_path):
     assert f90nml.read(Path(d) / "input.in")["knobs"]["beta"] == pytest.approx(expected, rel=1e-12)
 
 
-@pytest.mark.xfail(strict=True, reason="pyro GS2 writer multiplies aky by rmaj/r_geo; the reader does not undo it")
 def test_pyro_gs2_aky_round_trips_when_r_geo_differs(tmp_path):
     base = gs2_template(tmp_path, bespoke=True)
     Pyro(gk_file=base).write_gk_file(tmp_path / "out.in")
